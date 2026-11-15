@@ -890,6 +890,12 @@ def generate_ack_text(transcript):
 # an hour after "Drawing it now!" on a stalled request. Pages take 10-60 s;
 # this stays under gunicorn's 120 s worker timeout on the web path.
 IMAGE_TIMEOUT_S = 100
+GOOGLE_NO_IMAGE_FALLBACK_MODEL = "spacexai/grok-imagine-image-2.0"
+
+
+class GatewayNoImageError(RuntimeError):
+    """A successful chat response contained no usable image."""
+
 
 def generate_image(desc, model=None):
     """Generate a coloring page for ``desc`` and return the processed PNG path.
@@ -915,10 +921,26 @@ def generate_image(desc, model=None):
     via, slug, kwargs = route
     prompt = f"{load_coloring_prompt()}\n\nChild requested: {desc}"
     log.info("generating with %s (%s): %s", model, slug, desc)
-    if via == "chat":
-        img_bytes = _generate_chat_image(prompt, slug, kwargs)
-    else:
-        img_bytes = _generate_images_api(prompt, slug, kwargs)
+    started = time.monotonic()
+    try:
+        if via == "chat":
+            img_bytes = _generate_chat_image(prompt, slug, kwargs)
+        else:
+            img_bytes = _generate_images_api(prompt, slug, kwargs)
+    except GatewayNoImageError:
+        if via != "chat" or not slug.startswith("google/"):
+            raise
+        remaining = IMAGE_TIMEOUT_S - (time.monotonic() - started)
+        if remaining <= 0:
+            raise
+        _, fallback_slug, fallback_kwargs = IMAGE_ROUTES[GOOGLE_NO_IMAGE_FALLBACK_MODEL]
+        log.warning("%s returned no image; trying %s (%.1fs remaining)",
+                    slug, fallback_slug, remaining)
+        # Same child-safe coloring prompt, one alternate provider attempt, and
+        # one shared timeout budget. The selected dashboard model stays put.
+        img_bytes = _generate_images_api(
+            prompt, fallback_slug, fallback_kwargs, timeout=remaining,
+        )
     path = _postprocess(img_bytes)
     _remember_last_image(path)
     return path
@@ -985,20 +1007,39 @@ def _image_bytes_from_chat(completion):
 
 
 def _chat_no_image_error(completion):
-    """The model's text answer usually says why there is no image (refusal,
-    content filter); surface it instead of discarding it."""
-    content = finish_reason = None
+    """Surface the model/provider explanation without dumping image payloads."""
+    content = finish_reason = message = None
     choices = getattr(completion, "choices", None)
     if isinstance(choices, (list, tuple)) and choices:
-        content = getattr(getattr(choices[0], "message", None), "content", None)
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None)
         finish_reason = getattr(choices[0], "finish_reason", None)
     if content is not None and not isinstance(content, str):
         content = str(content)
+    # Gateway can normalize Google's image rejection to finish_reason='other'
+    # with empty content, retaining the useful explanation only in this extra.
+    finish_message = None
+    metadata = getattr(message, "provider_metadata", None)
+    if isinstance(metadata, dict):
+        for provider in ("vertex", "google"):
+            provider_info = metadata.get(provider)
+            if isinstance(provider_info, dict):
+                candidate = provider_info.get("finishMessage")
+                if isinstance(candidate, str) and candidate:
+                    finish_message = candidate
+                    break
     detail = f"finish_reason={finish_reason!r}"
-    if content:
-        detail += f", content={content[:300]!r}"
+    for key, value in (
+        ("content", content),
+        ("refusal", getattr(message, "refusal", None)),
+        ("finish_message", finish_message),
+        ("response_id", getattr(completion, "id", None)),
+        ("model", getattr(completion, "model", None)),
+    ):
+        if isinstance(value, str) and value:
+            detail += f", {key}={value[:300]!r}"
     log.error("gateway chat returned no image (%s)", detail)
-    return RuntimeError(f"No image in gateway chat response ({detail})")
+    return GatewayNoImageError(f"No image in gateway chat response ({detail})")
 
 
 def _image_bytes_from_images_response(result):
@@ -1012,8 +1053,10 @@ def _image_bytes_from_images_response(result):
     return data
 
 
-def _image_client():
-    return client.with_options(timeout=IMAGE_TIMEOUT_S, max_retries=0)
+def _image_client(*, timeout=None):
+    return client.with_options(
+        timeout=IMAGE_TIMEOUT_S if timeout is None else timeout, max_retries=0,
+    )
 
 
 def _generate_chat_image(prompt, slug, kwargs):
@@ -1029,12 +1072,14 @@ def _generate_chat_image(prompt, slug, kwargs):
     return img_bytes
 
 
-def _generate_images_api(prompt, slug, kwargs):
+def _generate_images_api(prompt, slug, kwargs, *, timeout=None):
     t0 = time.time()
-    result = _image_client().images.generate(model=slug, prompt=prompt, **kwargs)
+    result = _image_client(timeout=timeout).images.generate(
+        model=slug, prompt=prompt, **kwargs,
+    )
     img_bytes = _image_bytes_from_images_response(result)
-    log.info("gateway image responded in %.1fs (%dKB)",
-             time.time() - t0, len(img_bytes) // 1024)
+    log.info("gateway image %s responded in %.1fs (%dKB)",
+             slug, time.time() - t0, len(img_bytes) // 1024)
     return img_bytes
 
 

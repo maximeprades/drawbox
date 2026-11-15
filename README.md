@@ -56,6 +56,14 @@ from the dashboard Settings page (`image_model`). The default is
 `gpt-image`) and ids the Gateway retired (`google/gemini-3.1-flash-image-preview`,
 `openai/gpt-image-1`) still resolve to the matching catalog id.
 
+If a Google image model responds without an image, DrawBox tries the same
+coloring-page prompt once with `spacexai/grok-imagine-image-2.0`. Both attempts
+share the existing 100-second request budget. This works across both boxes,
+keeps the selected model and child-safety checks, and uses the same Gateway
+key. The fallback adds a Grok image charge when used; either provider can
+still decline a request. Provider explanations and fallback attempts appear
+in the server logs.
+
 ## Parts
 
 | Part | What It Does | ~Price |

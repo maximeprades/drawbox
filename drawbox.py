@@ -18,7 +18,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import traceback
 from urllib.error import HTTPError
 
 import numpy as np
@@ -706,7 +705,6 @@ def _handle_press(voice):
         voice.play("done")
     except Exception:
         log.exception("error in press handler")
-        traceback.print_exc()
         voice.play("error")
     finally:
         _set_busy(False)
